@@ -1,0 +1,224 @@
+x-airflow-config:
+  airflow_base_env: &airflow_base_env
+    # 1. Airflow Core Configuration
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${AIRFLOW_DB}
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
+
+    # 2. Airflow DAG Variables
+    REC_API_HOST: ${REC_API_HOST}
+    REDIS_HOST: redis_cache
+    POSTGRES_HOST: postgres_db
+
+    POSTGRES_USER: ${POSTGRES_USER}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    POSTGRES_DB: ${POSTGRES_DB}
+
+services:
+  # 1. PostgreSQL
+  postgres_db:
+    image: postgres:15-alpine
+    container_name: postgres_db
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    restart: always
+    ports:
+      - "${POSTGRES_PORT}:${POSTGRES_PORT}"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # 2. pgAdmin
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: pgadmin
+    restart: always
+    ports:
+      - "8088:80" 
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD}
+      PGADMIN_CONFIG_SERVER_MODE: 'False'
+      PGADMIN_LISTEN_PORT: 80
+    volumes:
+      - ./data/pgadmin:/var/lib/pgadmin
+    depends_on:
+      postgres_db:
+        condition: service_started
+
+  # 3. From SQLite to PostgreSQL
+  data_migration:
+    build:
+      context: .
+      dockerfile: ./service_db_api/Dockerfile
+    container_name: data_migration
+    environment:
+      POSTGRES_HOST: postgres_db
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      SQLITE_PATH: /app/service_db_api/db_tmdb.db
+    volumes:
+      - ./service_db_api:/app/service_db_api
+    command: python /app/service_db_api/migrate_db.py
+    depends_on:
+      postgres_db:
+        condition: service_healthy
+
+  # 4. Redis
+  redis_cache:
+    image: redis:7-alpine
+    container_name: redis_cache
+    volumes:
+      - ./data/redis:/data
+    restart: always
+
+  # 5.1 Airflow DB Init
+  airflow_init_db:
+    image: apache/airflow:2.9.3-python3.11 # 🚨 ОБНОВЛЕНО
+    container_name: airflow_init_db
+    env_file: ./.env
+    environment:
+      <<: *airflow_base_env
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./data/airflow:/opt/airflow/data
+    command: airflow db migrate
+    depends_on:
+      postgres_db:
+        condition: service_healthy
+      data_migration:
+        condition: service_completed_successfully
+  
+  # 5.2 Airflow Create User 
+  airflow_create_user:
+    image: apache/airflow:2.9.3-python3.11
+    container_name: airflow_create_user
+    env_file: ./.env
+    environment:
+      <<: *airflow_base_env
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./data/airflow:/opt/airflow/data
+    command: >
+      bash -c "
+      airflow db check-migrations 
+      && 
+      airflow users create 
+      --username {YOUR USER}
+      --password {YOUR PASS} 
+      --firstname {YOUR PASS}  
+      --lastname {YOUR PASS}  
+      --role {YOUR PASS}  
+      --email {YOUR PASS} 
+      "
+    depends_on:
+      airflow_init_db:
+        condition: service_completed_successfully
+
+  # 5.3 Airflow Scheduler
+  airflow_scheduler:
+    image: apache/airflow:2.9.3-python3.11
+    container_name: airflow_scheduler
+    restart: always
+    env_file: ./.env
+    user: root
+    environment:
+      <<: *airflow_base_env
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./data/airflow:/opt/airflow/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: airflow scheduler
+    depends_on:
+      airflow_webserver:
+        condition: service_healthy
+      airflow_create_user:
+        condition: service_completed_successfully
+        
+  # 5.4 Airflow Webserver 
+  airflow_webserver:
+    image: apache/airflow:2.9.3-python3.11
+    container_name: airflow_webserver
+    restart: always
+    env_file: ./.env
+    user: root
+    environment:
+      <<: *airflow_base_env 
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./data/airflow:/opt/airflow/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "8080:8080"
+    command: airflow webserver
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 30s
+      retries: 5
+    depends_on:
+      postgres_db:
+        condition: service_healthy
+      redis_cache:
+        condition: service_started
+      airflow_create_user:
+        condition: service_completed_successfully
+
+      
+  # 6. Service Rec API (FastAPI)
+  service_rec_api:
+    build:
+      context: .
+      dockerfile: ./service_rec_api/Dockerfile
+    container_name: service_rec_api
+    restart: always
+    ports:
+      - "${REC_API_PORT}:${REC_API_PORT}"
+    environment:
+      REDIS_HOST: redis_cache
+      REDIS_PORT: ${REDIS_PORT}
+    volumes:
+      - ./models:/app/models
+    depends_on:
+      - redis_cache
+
+  # 7. Service DB API
+  service_db_api:
+    build:
+      context: .
+      dockerfile: ./service_db_api/Dockerfile
+    image: service_db_api:latest
+    container_name: service_db_api_builder
+    volumes:
+      - ./models:/app/models
+    environment:
+      REDIS_HOST: redis_cache
+      POSTGRES_HOST: postgres_db
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    command: ["tail", "-f", "/dev/null"]
+
+  # 8. Telegram Bot
+  telegram_bot:
+    build:
+      context: .
+      dockerfile: ./telegram_bot/Dockerfile
+    container_name: telegram_bot
+    restart: always
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN}
+      REC_API_URL: http://${REC_API_HOST}:${REC_API_PORT}/process
+    depends_on:
+      - service_rec_api
